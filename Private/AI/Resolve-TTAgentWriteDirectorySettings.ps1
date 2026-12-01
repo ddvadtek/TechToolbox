@@ -43,7 +43,13 @@ function Compose-TTAgentFilesystemMcpServer {
         [Parameter()][ValidateSet('observe', 'enforce')][string]$PolicyStartupMode
     )
 
-    $filesystemWriteSettings = Resolve-TTAgentWriteDirectorySettings -WriteDirectory $WriteDirectory -AuthorizedPathRoots $AuthorizedPathRoots
+    $serverArguments = @()
+    $serverArgumentsProperty = $Server.PSObject.Properties['arguments']
+    if ($null -ne $serverArgumentsProperty -and $null -ne $serverArgumentsProperty.Value) {
+        $serverArguments = @($serverArgumentsProperty.Value)
+    }
+
+    $filesystemWriteSettings = Resolve-TTAgentWriteDirectorySettings -WriteDirectory $WriteDirectory -AuthorizedPathRoots $AuthorizedPathRoots -ServerArguments $serverArguments
     $Server.arguments = $filesystemWriteSettings.Arguments
     return $Server
 }
@@ -52,7 +58,8 @@ function Resolve-TTAgentWriteDirectorySettings {
     [CmdletBinding()]
     param(
         [Parameter()][string[]]$WriteDirectory,
-        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$AuthorizedPathRoots
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$AuthorizedPathRoots,
+        [Parameter()][AllowEmptyCollection()][string[]]$ServerArguments
     )
 
     $authorized = @($AuthorizedPathRoots | ForEach-Object { Resolve-TTAgentPathRoot -Path $_ })
@@ -100,12 +107,22 @@ function Resolve-TTAgentWriteDirectorySettings {
         throw 'Filesystem MCP authorization failed: no effective filesystem roots remain within the resolved agent-authorized path roots.'
     }
 
+    $filesystemPackage = '@modelcontextprotocol/server-filesystem@2.4.1'
+    foreach ($argument in @($ServerArguments)) {
+        $argumentText = [string]$argument
+        if ([string]::IsNullOrWhiteSpace($argumentText)) { continue }
+        if ($argumentText -match '^@modelcontextprotocol/server-filesystem(?:@.+)?$') {
+            $filesystemPackage = if ($argumentText -eq '@modelcontextprotocol/server-filesystem') { '@modelcontextprotocol/server-filesystem@2.4.1' } else { $argumentText }
+            break
+        }
+    }
+
     $allowedRoots = @($resolvedDirectories.ToArray())
     return [pscustomobject]@{
         FilesystemRoot   = $allowedRoots[0]
         AllowedRoots     = $allowedRoots
         EnvironmentRoots = ([string]::Join([System.IO.Path]::PathSeparator, $allowedRoots))
-        Arguments        = @('-y', '@modelcontextprotocol/server-filesystem') + $allowedRoots
+        Arguments        = @('-y', $filesystemPackage) + $allowedRoots
     }
 }
 
@@ -114,8 +131,8 @@ function Resolve-TTAgentWriteDirectorySettings {
 # SIG # Begin signature block
 # MIImyAYJKoZIhvcNAQcCoIImuTCCJrUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD5HoKYljUTu6z9
-# hf7WlrNgLkATOQbAWeyOWkrluKumhKCCIFgwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBBi6SxJOmULIaT
+# ewjmPepBCF/lgOsEFyO1K4R7HHT4L6CCIFgwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -292,31 +309,31 @@ function Resolve-TTAgentWriteDirectorySettings {
 # RGF0YSBTeXN0ZW1zIFMuQS4xJDAiBgNVBAMTG0NlcnR1bSBDb2RlIFNpZ25pbmcg
 # MjAyMSBDQQIQaUxS13LZ+T2yWtALNyBsbTANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCZ
-# JuK1w53y/KV8GLe6+kvoGuhP8tL13lHKUmXv2d67MjANBgkqhkiG9w0BAQEFAASC
-# AYCmwEsGfq0SbOfJ6IhcDUakqZFM7XK7Po2Ne/ekUYpp/xSKkpeU9NNHiLMbZHo5
-# 2kHbdOtzt6EHdypkwIODUiYLi3SXijIoSgu/Vz60tTbCSK5u+Z08uiXzr3V3pYMF
-# JcAE3f47KwHLzppxF19TMV5i7ya5TPcn60n2aqH5qb0Ib+u4SwjqfwZUyE2zT4Tm
-# NE17RFlEMiC6AvMhomacpoeD/LdZltcQRpQsIJZ2nscv6syRdNn/58Zsm00AT4s3
-# 6WILxrZx0mT8xyf07OU1q7U36XF/25NgAXLY60FAKeMV373qVX7sFNTUVbx744GY
-# EVaiA8TyInlRegh2xCJvGJaN/QZnn1PAh06ra9iTlKD1YuESb8jDohCBMBbI7vfd
-# GI1qWVGvVueffinx5TEGTCDK0ff3vQrpIkvvKFE7qeWdDtpmTajSXwf+YkKKkkFY
-# B57e6qvPz/wnSXHe/Ip7G76djhoYF5S0KVNk5lfyD915BPmwpGaLC+diGxlM6XlY
-# YyChggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQGEwJV
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAB
+# dZmist2EGZ551otB5X96pUFbtvgeRt7bPRWf5y7PeTANBgkqhkiG9w0BAQEFAASC
+# AYA+y54EXOfIf3dS4ojxleMs/n1khURBTEgLZRz35fCoHBr/7scDetYVGdrVza2C
+# LR/lDg3V7rUS0akPpUCmoFtrKxEzlGgJHo5jcuxmUMyhzJLgK65JlnN4QRt6SoTO
+# nlbQ9DoaFL2FHCc9w28e1Rvs/9qR9FIZuS8U/P7YhjbH7Y9o1Y9sUUyduG9hsWQE
+# Qz3X6hw9QrYASPBpds7yc/snhVuSAMoSbBf1CYdryMk6GGw5AzZaFruiRDHCGbLO
+# QG1dSohZy/VjVE/G4yd08cPj7c5IzpDTZ2j7FOvUoRRSXhDxaGNOu2DNDP+uxq9W
+# QZU3QlWnBIYQrIRXfW5mzNq45RwjxcLeB4ONNiKDzaU1gBR8sjGcPwvZWWKo6aEs
+# 6q2K9S/WqBY+FgFscBiXzUu1LePvm1SWXUKrppSQo5FNIZ3xr4P/K+rRfIJvuSpn
+# xEYz0sh95k8B+PuVF56ltrEfdlTvD0GNnbpyVaVaF8t+pLgpuhaoVGvrTUpbeu2W
+# JEihggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQGEwJV
 # UzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0IFRy
 # dXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0ExAhAI
 # T9wzT35FTtvDD4/5khg1MA0GCWCGSAFlAwQCAQUAoGkwGAYJKoZIhvcNAQkDMQsG
-# CSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMTIxMjIxMzE1WjAvBgkqhkiG
-# 9w0BCQQxIgQgJFXVsWousz7/rhfgEmvY2qo7BwyhHEqn3Aj829jyqB0wDQYJKoZI
-# hvcNAQEBBQAEggIAkRsPf9UtABqMIDvdU4sMEgrzWvjByY8Dy2/qMj7jvff+l6ym
-# GXXT83XzT3Npkt15mnwMQw8k9gp0Luwf382TY5NIH8v+LRDquV6D67s/8jH9LEoJ
-# uCkBVwds88fCERj4gR522JrKnDCXX2mhvVQKxLqSF8KsrJx+Kk0oUlhvI8bEaz1A
-# +fhM8cK80vuatGGBkTMsQrco9qtuVHSajZb6Dpyc0VFu+6SVzmxcg0lmp6SpsTsK
-# 2/XvFnQkUrMRb6aqOQiJIE3fV+9ZE/BD6AcGS+0pNYWWlDXP+8wynlpkX2QlqPvX
-# db0xEbjGNt+uGd3yMUT95Kn6XDi6HB6kLBoCZXSU4waGDGRlLOkR0URSkiToVEfz
-# 6FXqOk2ek1Bx9hCajXT9feZeOyZr1fPg6spI+NKcWq7Z4iKEpx09ESHMms0YNs68
-# WEXEimxkBknw6QahgICXO/q8lGv4bu0RSInS+rTgeG7t88HPOadF9hTPxJsXCuQp
-# afJqPLMiSNpMg7H7fgf0fbfEohT7LPPHjZHQ28RQlB+ExDmhFdEhxCt3VAtffoEb
-# S92yQ6VudHAq9No/uTOLtyrvXRDNbm0aaNZFKCF+XjU+5Bwsqvi02a0BCo3Pvmw6
-# 98pJOuDMruEnKsOgkt45f150Bn53oEMigaRItOGdy1va+35MgNOu4MF7arQ=
+# CSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMTI5MDQwNTQ1WjAvBgkqhkiG
+# 9w0BCQQxIgQgNID0pE+ZEfpYui1meRDzbDk6Fvv0/g7iAMwc8kLbjG0wDQYJKoZI
+# hvcNAQEBBQAEggIASEdT/37bIvI15ilQQxQLklrUT5wCK+Brb6Xjfrket8UzWwaZ
+# To5ZrX0fx2abHxeb9QLcWUWVel2AmgL0E0ZwzE9Uw04y5Br5SL9WBCpwKzgy7V5w
+# pFXw8Xx3wF7svaQvQ6ale6OYXDezJ6695vPfn8XnsfqEbh/iRPwCpLqVcQ5pV4lJ
+# +oIWgmY4izRUY8bsBs60IdkH8/JvMpvomJfNcm/sloiSvecGkqaukMCpxJ2nZDKx
+# ULf1VA4jjRbsTof5mgcZNOW77fLzL/C+48Q0lDOuGkzrnhUdM+g4/Y/cG7gQ1R1g
+# STqT2XC9IJadPAXC90R4pbMovMDqHI4LTh60g76vU1mNuDjGXPOgzdIrF+IMEVUC
+# YGpz49TaysAuOsiiOyj9qTCUu0ERxOk43nMtfgiVHNkI4D02kJc6Meu6jAPB1R5b
+# 4voiomdCPUz4dhIVUgJLvP7bEtdB1xSVOGWglleOvdz3MtUYpmx8BPkC/ypJ3PPU
+# pMh0JSxjG1fc10j5hOScA89tzTgBAnXzD+L3tIRyBbvgfCeh2VtHK8N6aMeItWvi
+# dmH0KXxMFpeKPkwd+MOA40Sba1KUA8thdWYVGYcZb8vjfBHNzsuJqjHD4SI6DTJK
+# lz+LDTmjHUiPItMgsJj0ZeIvFCYrvG/fMLet5lItjl6j3266PxBWo3yOKwE=
 # SIG # End signature block

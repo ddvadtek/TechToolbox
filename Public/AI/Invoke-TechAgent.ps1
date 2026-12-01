@@ -78,6 +78,10 @@ function Invoke-TechAgent {
         Turns prompt preflight warnings into a blocking validation failure when
         prompt quality is too low for reliable execution.
 
+    .PARAMETER StartupProbe
+        Prints a console startup probe with discovered tool availability and MCP
+        server startup status after the agent response metadata is parsed.
+
     .PARAMETER AutoPromptHint
         Prints a preflight-ready prompt rewrite suggestion when warnings or
         critical preflight findings are detected. This does not alter the
@@ -87,6 +91,10 @@ function Invoke-TechAgent {
         Performs a single preflight rewrite pass using the generated prompt
         hint when prompt quality is weak. The command then continues with the
         rewritten prompt for this run only.
+
+    .PARAMETER PromptStats
+        Prints prompt transport diagnostics (budgets, delivered size/hash, and
+        provider-bound estimates) without changing prompt packing behavior.
 
     .PARAMETER OutputContract
         Final response format contract. `markdown` allows Markdown output,
@@ -103,7 +111,7 @@ function Invoke-TechAgent {
 
     .PARAMETER ReasoningEffort
         Optional explicit reasoning effort override for GPT-5.3-Codex responses.
-        Supported values: `low`, `medium`, `high`, `xhigh`.
+        Supported values: `low`, `medium`, `high`, `xhigh`, `max`.
 
     .PARAMETER ReasoningEffortAuto
         Automatically selects reasoning effort when no explicit override is
@@ -164,6 +172,9 @@ function Invoke-TechAgent {
         Allows higher-order meta tools (for example Invoke-TechAgent)
         to be available to the agent for this run. Disabled by default to
         reduce recursive orchestration loops.
+
+    .PARAMETER EnableTerminalHandoffPreview
+        Opts this invocation into fixed-path, verification-only Preview authorization verification. Does not provision trust or issue authorization.
 
     .EXAMPLE
         Invoke-TechAgent "Run system diagnostics and summarize findings."
@@ -238,10 +249,16 @@ function Invoke-TechAgent {
         [switch]$StrictPromptPreflight,
 
         [Parameter()]
+        [switch]$StartupProbe,
+
+        [Parameter()]
         [switch]$AutoPromptHint,
 
         [Parameter()]
         [switch]$AutoRerunFromHint,
+
+        [Parameter()]
+        [switch]$PromptStats,
 
         [Parameter()]
         [ValidateSet('markdown', 'plain-text', 'json')]
@@ -256,7 +273,7 @@ function Invoke-TechAgent {
         [string]$ThinkingMode,
 
         [Parameter()]
-        [ValidateSet('low', 'medium', 'high', 'xhigh')]
+        [ValidateSet('low', 'medium', 'high', 'xhigh', 'max')]
         [string]$ReasoningEffort,
 
         [Parameter()]
@@ -308,6 +325,9 @@ function Invoke-TechAgent {
 
         [Parameter()]
         [switch]$AllowMetaTools,
+
+        [Parameter()]
+        [switch]$EnableTerminalHandoffPreview,
 
         [Parameter()]
         [string[]]$WriteDirectory,
@@ -468,9 +488,10 @@ function Invoke-TechAgent {
             'medium' { }
             'high' { }
             'xhigh' { }
+            'max' { }
             default {
                 Write-Warning (
-                    "`nInvoke-TechAgent: Ignoring unsupported reasoning effort value '{0}'. Supported values: low, medium, high, xhigh." -f $resolvedReasoningEffort
+                    "`nInvoke-TechAgent: Ignoring unsupported reasoning effort value '{0}'. Supported values: low, medium, high, xhigh, max." -f $resolvedReasoningEffort
                 )
                 $resolvedReasoningEffort = $null
             }
@@ -647,8 +668,15 @@ function Invoke-TechAgent {
     $markdownRagContextCharacters = 0
     $markdownRagModelConfigured = '(none)'
     $markdownRagStatusReason = '(none)'
+    $markdownEmptyContentRecoveryCount = 0
+    $markdownEmptyContentTerminalReason = 'None'
+    $promptTransportStats = $null
     $markdownToolTrace = @()
     $agentMetadataToolNames = @()
+    $agentAvailableTools = @()
+    $agentAvailableFileUpdateTools = @()
+    $agentMcpStartupStatuses = @()
+    $agentMcpStartupErrors = @()
     $agentMetadataParsed = $false
     $capturedStdOut = ''
     $capturedStdErr = ''
@@ -662,8 +690,10 @@ function Invoke-TechAgent {
     $stdoutTask = $null
     $stderrTask = $null
     $requestPath = $null
+    $childScriptPath = $null
     $resolvedApiKey = $null
     $toolCredentialPath = $null
+    $agentProcessStarted = $false
 
     $expectedOutputPath = Resolve-TTAgentExpectedOutputPath -PromptText $Prompt
 
@@ -1490,6 +1520,7 @@ Hard requirement:
             Verbose                        = $false
             MaxIterations                  = $resolvedMaxIterations
             PromptHistoryItems             = $resolvedPromptHistoryItems
+            EnableTerminalHandoffPreview   = [bool]$EnableTerminalHandoffPreview.IsPresent
             MemoryPath                     = $memoryPath
             AutoRetryOnRecursion           = $autoRetryOnIterationLimit
             ReturnMetadata                 = $true
@@ -1786,8 +1817,31 @@ $config.DestructiveApprovalCallback = $destructiveApprovalCallback
 $runCancellation = [System.Threading.CancellationTokenSource]::new()
 $cancelHandler = [System.ConsoleCancelEventHandler]{ param($sender, $eventArgs) $eventArgs.Cancel = $true; $runCancellation.Cancel() }
 [System.Console]::add_CancelKeyPress($cancelHandler)
+$previewComposition = $null
 try {
-    $result = [TechToolbox.Agent.Core.AgentCore]::RunAgentAsync($config, [string]$request.Prompt, $runCancellation.Token).GetAwaiter().GetResult()
+    if ([bool]$request.EnableTerminalHandoffPreview) {
+        try {
+            $trustHostType = $loadedAgentAssembly.GetType('TechToolbox.Agent.Retrieval.TerminalHandoffTrustHost', $true)
+            $composeMethod = $trustHostType.GetMethod('CreateCurrentUserPreviewVerification', [System.Reflection.BindingFlags]::Public -bor [System.Reflection.BindingFlags]::Static)
+            if ($null -eq $composeMethod) { throw 'Verifier composition unavailable.' }
+            $previewComposition = $composeMethod.Invoke($null, @())
+        }
+        catch {
+            [Console]::Error.WriteLine('WARNING: Terminal-handoff Preview verification is unavailable; continuing without Preview capability.')
+            $previewComposition = $null
+        }
+    }
+
+    if ($null -ne $previewComposition) {
+        try {
+            $previewCapabilities = $previewComposition.Capabilities
+            $result = [TechToolbox.Agent.Core.AgentCore]::RunAgentAsync($config, [string]$request.Prompt, $runCancellation.Token, $previewCapabilities).GetAwaiter().GetResult()
+        }
+        finally { $previewComposition.Dispose() }
+    }
+    else {
+        $result = [TechToolbox.Agent.Core.AgentCore]::RunAgentAsync($config, [string]$request.Prompt, $runCancellation.Token).GetAwaiter().GetResult()
+    }
     [Console]::Write($result)
 }
 finally {
@@ -1796,7 +1850,9 @@ finally {
 }
 '@
 
-        $encodedChildScript = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($childScript))
+        $childScriptPath = Join-Path ([System.IO.Path]::GetTempPath()) ("techtoolbox-agent-child-{0}.ps1" -f ([guid]::NewGuid().ToString('N')))
+        Set-Content -LiteralPath $childScriptPath -Value $childScript -Encoding utf8
+
         $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
         $startInfo.FileName = $childPwsh
         $startInfo.UseShellExecute = $false
@@ -1952,17 +2008,23 @@ finally {
             'TT_AGENT_READ_FILE_SUMMARY_THRESHOLD_CHARS'        = '30000'
             'TT_AGENT_MAX_TOOL_RESULT_CHARS'                    = '30000'
             'TT_AGENT_READ_FILE_PROMPT_COMPACT_THRESHOLD_CHARS' = '12000'
+            'TT_AGENT_USER_GOAL_MAX_CHARS'                      = '12000'
+            'TT_AGENT_GOAL_MESSAGE_MAX_CHARS'                   = '50000'
         }
         $adaptiveFrontierDefaults = @{
             'TT_AGENT_READ_FILE_SUMMARY_THRESHOLD_CHARS'        = '90000'
             'TT_AGENT_MAX_TOOL_RESULT_CHARS'                    = '90000'
             'TT_AGENT_READ_FILE_PROMPT_COMPACT_THRESHOLD_CHARS' = '30000'
+            'TT_AGENT_USER_GOAL_MAX_CHARS'                      = '30000'
+            'TT_AGENT_GOAL_MESSAGE_MAX_CHARS'                   = '120000'
             'TT_AGENT_LLM_MAX_OUTPUT_TOKENS'                    = '8192'
         }
         $adaptiveFrontierXlDefaults = @{
             'TT_AGENT_READ_FILE_SUMMARY_THRESHOLD_CHARS'        = '120000'
             'TT_AGENT_MAX_TOOL_RESULT_CHARS'                    = '120000'
             'TT_AGENT_READ_FILE_PROMPT_COMPACT_THRESHOLD_CHARS' = '45000'
+            'TT_AGENT_USER_GOAL_MAX_CHARS'                      = '120000'
+            'TT_AGENT_GOAL_MESSAGE_MAX_CHARS'                   = '220000'
             'TT_AGENT_LLM_MAX_OUTPUT_TOKENS'                    = '12000'
         }
 
@@ -1979,6 +2041,8 @@ finally {
                     'readFileSummaryThresholdChars'       = 'TT_AGENT_READ_FILE_SUMMARY_THRESHOLD_CHARS'
                     'maxToolResultChars'                  = 'TT_AGENT_MAX_TOOL_RESULT_CHARS'
                     'readFilePromptCompactThresholdChars' = 'TT_AGENT_READ_FILE_PROMPT_COMPACT_THRESHOLD_CHARS'
+                    'userGoalMaxChars'                    = 'TT_AGENT_USER_GOAL_MAX_CHARS'
+                    'goalMessageMaxChars'                 = 'TT_AGENT_GOAL_MESSAGE_MAX_CHARS'
                     'llmMaxOutputTokens'                  = 'TT_AGENT_LLM_MAX_OUTPUT_TOKENS'
                 }
 
@@ -2072,6 +2136,8 @@ finally {
         $startInfo.Environment['TT_LocalDataRoot'] = $script:TT.LocalDataRoot
         $startInfo.Environment['TT_ModuleRoot'] = $script:TT.ModuleRoot
         $startInfo.Environment['TT_AGENT_RUNTIME_RUN_ID'] = $runtimeRunId
+        $startInfo.Environment['TT_AGENT_ADAPTIVE_LIMIT_PROFILE'] = $adaptiveLimitProfile
+        $startInfo.Environment['TT_AGENT_PROMPT_SOURCE'] = $promptSourceLabel
         $startInfo.Environment['TT_AGENT_REQUEST_PATH'] = $requestPath
         $startInfo.Environment['TT_AGENT_LLM_TEMPERATURE'] = [string]$qualitySettings.Temperature
         $startInfo.Environment['TT_AGENT_LLM_TOP_P'] = [string]$qualitySettings.TopP
@@ -2119,16 +2185,17 @@ finally {
 
         [void]$startInfo.ArgumentList.Add('-NoProfile')
         [void]$startInfo.ArgumentList.Add('-NonInteractive')
-        [void]$startInfo.ArgumentList.Add('-EncodedCommand')
-        [void]$startInfo.ArgumentList.Add($encodedChildScript)
+        [void]$startInfo.ArgumentList.Add('-File')
+        [void]$startInfo.ArgumentList.Add($childScriptPath)
 
         try {
             $agentProc = [System.Diagnostics.Process]::new()
             $agentProc.StartInfo = $startInfo
+            $runtimeStatusPath = Join-Path $script:TT.LocalDataRoot 'Artifacts\agent-runtime\current-status.json'
             if (-not $agentProc.Start()) {
                 throw 'Failed to start child PowerShell process for TechToolbox.Agent.'
             }
-            $runtimeStatusPath = Join-Path $script:TT.LocalDataRoot 'Artifacts\agent-runtime\current-status.json'
+            $agentProcessStarted = $true
 
             $approvalRequestPrefix = '__TT_APPROVAL_REQUEST__:'
             $approvalDecisionCache = [System.Collections.Generic.Dictionary[string, TechToolbox.Agent.Core.DestructiveAuthorizationScope]]::new([System.StringComparer]::Ordinal)
@@ -2762,6 +2829,28 @@ finally {
                             })
                     }
 
+                    if ($null -ne $metadataObject -and $metadataObject.PSObject.Properties['AvailableTools']) {
+                        $agentAvailableTools = @($metadataObject.AvailableTools | ForEach-Object {
+                                if ($null -ne $_) { [string]$_ }
+                            })
+                    }
+
+                    if ($null -ne $metadataObject -and $metadataObject.PSObject.Properties['AvailableFileUpdateTools']) {
+                        $agentAvailableFileUpdateTools = @($metadataObject.AvailableFileUpdateTools | ForEach-Object {
+                                if ($null -ne $_) { [string]$_ }
+                            })
+                    }
+
+                    if ($null -ne $metadataObject -and $metadataObject.PSObject.Properties['McpStartupStatuses']) {
+                        $agentMcpStartupStatuses = @($metadataObject.McpStartupStatuses)
+                    }
+
+                    if ($null -ne $metadataObject -and $metadataObject.PSObject.Properties['McpStartupErrors']) {
+                        $agentMcpStartupErrors = @($metadataObject.McpStartupErrors | ForEach-Object {
+                                if ($null -ne $_) { [string]$_ }
+                            })
+                    }
+
                     if ($null -ne $metadataObject -and $metadataObject.PSObject.Properties['RagUsed']) {
                         $markdownRagUsed = [bool]$metadataObject.RagUsed
                     }
@@ -2853,6 +2942,21 @@ finally {
                             $markdownRagStatusReason = $resolvedRagStatusReason
                         }
                     }
+
+                    if ($null -ne $metadataObject -and $metadataObject.PSObject.Properties['PromptTransportStats']) {
+                        $promptTransportStats = $metadataObject.PromptTransportStats
+                    }
+
+                    if ($null -ne $metadataObject -and $metadataObject.PSObject.Properties['EmptyContentRecoveryCount']) {
+                        $markdownEmptyContentRecoveryCount = [int]$metadataObject.EmptyContentRecoveryCount
+                    }
+
+                    if ($null -ne $metadataObject -and $metadataObject.PSObject.Properties['EmptyContentTerminalReason']) {
+                        $resolvedEmptyContentTerminalReason = [string]$metadataObject.EmptyContentTerminalReason
+                        if (-not [string]::IsNullOrWhiteSpace($resolvedEmptyContentTerminalReason)) {
+                            $markdownEmptyContentTerminalReason = $resolvedEmptyContentTerminalReason
+                        }
+                    }
                 }
             }
             catch {
@@ -2866,6 +2970,119 @@ finally {
         elseif ($null -ne $agentState -and $agentState.ContainsKey('toolNames')) {
             $markdownToolTrace = Convert-TTAgentToolTrace -ToolNames @($agentState['toolNames'])
         }
+
+        if ($StartupProbe.IsPresent) {
+            Write-Host ''
+            Write-Host '=== TechAgent Startup Probe ===' -ForegroundColor Cyan
+            Write-Host ("Execution mode: {0}" -f $resolvedExecutionMode) -ForegroundColor DarkCyan
+            Write-Host ("Configured MCP servers: {0}" -f @($normalizedMcpServersForChild).Count) -ForegroundColor DarkCyan
+            Write-Host ("Available tools discovered: {0}" -f @($agentAvailableTools).Count) -ForegroundColor DarkCyan
+            Write-Host ("Available file-update tools: {0}" -f $(if (@($agentAvailableFileUpdateTools).Count -eq 0) { '(none)' } else { @($agentAvailableFileUpdateTools) -join ', ' })) -ForegroundColor DarkCyan
+
+            if (@($agentMcpStartupStatuses).Count -gt 0) {
+                Write-Host ''
+                Write-Host 'MCP server startup status:' -ForegroundColor Yellow
+                foreach ($status in @($agentMcpStartupStatuses)) {
+                    $serverName = [string]$status.ServerName
+                    $startupSucceeded = [bool]$status.StartupSucceeded
+                    $allowedInMode = [bool]$status.AllowedInExecutionMode
+                    $discoveredCount = [int]$status.DiscoveredToolCount
+                    $filteredCount = [int]$status.FilteredToolCount
+                    $failure = [string]$status.Failure
+                    $marker = if ($startupSucceeded) { '[OK]' } elseif (-not $allowedInMode) { '[SKIP]' } else { '[FAIL]' }
+                    $markerColor = if ($startupSucceeded) { 'Green' } elseif (-not $allowedInMode) { 'DarkYellow' } else { 'Red' }
+                    Write-Host ("  {0} {1}  discovered={2}  allowed={3}" -f $marker, $serverName, $discoveredCount, $filteredCount) -ForegroundColor $markerColor
+                    if (-not [string]::IsNullOrWhiteSpace($failure)) {
+                        Write-Host ("      reason: {0}" -f $failure) -ForegroundColor DarkYellow
+                    }
+                }
+            }
+
+            if (@($agentMcpStartupErrors).Count -gt 0) {
+                Write-Host ''
+                Write-Host 'MCP startup errors:' -ForegroundColor Red
+                foreach ($startupError in @($agentMcpStartupErrors)) {
+                    Write-Host ("  - {0}" -f [string]$startupError) -ForegroundColor DarkYellow
+                }
+            }
+            Write-Host '=== End Startup Probe ===' -ForegroundColor Cyan
+            Write-Host ''
+        }
+
+        if ($agentMetadataParsed -and $resolvedExecutionMode -eq 'execute' -and @($agentAvailableFileUpdateTools).Count -eq 0 -and @($agentMcpStartupErrors).Count -gt 0) {
+            $startupErrorSummary = @($agentMcpStartupErrors) -join '; '
+            Write-Log -Level Warn -Message ("No file-update tools were discovered for this execute run. MCP startup details: {0}" -f $startupErrorSummary)
+        }
+
+        if ($PromptStats.IsPresent) {
+            $resolvedPromptStats = $promptTransportStats
+            if ($null -eq $resolvedPromptStats) {
+                $promptBytes = [System.Text.Encoding]::UTF8.GetBytes([string]$Prompt)
+                $promptSha = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData($promptBytes)).Replace('-', '')
+                $resolvedPromptStats = [pscustomobject]@{
+                    PromptStatus                           = 'EXACT'
+                    PromptSource                           = $promptSourceLabel
+                    AdaptiveProfile                        = $adaptiveLimitProfile
+                    OriginalPromptCharacters               = ([string]$Prompt).Length
+                    OriginalPromptLines                    = if ([string]::IsNullOrEmpty([string]$Prompt)) { 0 } else { (([string]$Prompt -split "`r?`n").Count) }
+                    OriginalPromptSha256                   = $promptSha
+                    UserGoalEffectiveBudgetCharacters      = 0
+                    DeliveredPromptCharacters              = ([string]$Prompt).Length
+                    DeliveredPromptSha256                  = $promptSha
+                    PromptCompacted                        = $false
+                    PromptTruncated                        = $false
+                    PromptCompactionReason                 = ''
+                    PromptTruncationReason                 = ''
+                    GoalMessageEffectiveBudgetCharacters   = 0
+                    PolicyCharacters                       = 0
+                    MemoryCharacters                       = 0
+                    RagProducedCharacters                  = 0
+                    RagDeliveredCharacters                 = 0
+                    OptionalSectionsOmitted                = @()
+                    FinalSystemMessageCharacters           = 0
+                    FinalUserMessageCharacters             = 0
+                    TotalProviderBoundMessageCharacters    = 0
+                    ApproximateProviderInputTokensEstimate = 0
+                    ConfiguredMaxOutputTokens             = $null
+                    EffectiveMaxOutputTokens              = 0
+                    ConfiguredMaxToolResultChars          = $null
+                    EffectiveMaxToolResultChars           = 0
+                }
+            }
+
+            Write-Host ''
+            Write-Host '=== Prompt Transport Stats ===' -ForegroundColor Cyan
+            Write-Host ("Status: {0}" -f [string]$resolvedPromptStats.PromptStatus) -ForegroundColor DarkCyan
+            Write-Host ("PromptSource: {0}" -f [string]$resolvedPromptStats.PromptSource) -ForegroundColor DarkCyan
+            Write-Host ("AdaptiveProfile: {0}" -f [string]$resolvedPromptStats.AdaptiveProfile) -ForegroundColor DarkCyan
+            Write-Host ("OriginalPromptChars: {0}" -f [int]$resolvedPromptStats.OriginalPromptCharacters) -ForegroundColor DarkCyan
+            Write-Host ("OriginalPromptLines: {0}" -f [int]$resolvedPromptStats.OriginalPromptLines) -ForegroundColor DarkCyan
+            Write-Host ("OriginalPromptSha256: {0}" -f [string]$resolvedPromptStats.OriginalPromptSha256) -ForegroundColor DarkCyan
+            Write-Host ("UserGoalEffectiveBudgetChars: {0}" -f [int]$resolvedPromptStats.UserGoalEffectiveBudgetCharacters) -ForegroundColor DarkCyan
+            Write-Host ("DeliveredPromptChars: {0}" -f [int]$resolvedPromptStats.DeliveredPromptCharacters) -ForegroundColor DarkCyan
+            Write-Host ("DeliveredPromptSha256: {0}" -f [string]$resolvedPromptStats.DeliveredPromptSha256) -ForegroundColor DarkCyan
+            Write-Host ("PromptCompacted: {0}" -f [bool]$resolvedPromptStats.PromptCompacted) -ForegroundColor DarkCyan
+            Write-Host ("PromptTruncated: {0}" -f [bool]$resolvedPromptStats.PromptTruncated) -ForegroundColor DarkCyan
+            Write-Host ("PromptCompactionReason: {0}" -f [string]$resolvedPromptStats.PromptCompactionReason) -ForegroundColor DarkCyan
+            Write-Host ("PromptTruncationReason: {0}" -f [string]$resolvedPromptStats.PromptTruncationReason) -ForegroundColor DarkCyan
+            Write-Host ("GoalMessageEffectiveBudgetChars: {0}" -f [int]$resolvedPromptStats.GoalMessageEffectiveBudgetCharacters) -ForegroundColor DarkCyan
+            Write-Host ("PolicyChars: {0}" -f [int]$resolvedPromptStats.PolicyCharacters) -ForegroundColor DarkCyan
+            Write-Host ("MemoryChars: {0}" -f [int]$resolvedPromptStats.MemoryCharacters) -ForegroundColor DarkCyan
+            Write-Host ("RagProducedChars: {0}" -f [int]$resolvedPromptStats.RagProducedCharacters) -ForegroundColor DarkCyan
+            Write-Host ("RagDeliveredChars: {0}" -f [int]$resolvedPromptStats.RagDeliveredCharacters) -ForegroundColor DarkCyan
+            Write-Host ("OptionalSectionsOmitted: {0}" -f (($resolvedPromptStats.OptionalSectionsOmitted | ForEach-Object { [string]$_ }) -join '; ')) -ForegroundColor DarkCyan
+            Write-Host ("FinalSystemMessageChars: {0}" -f [int]$resolvedPromptStats.FinalSystemMessageCharacters) -ForegroundColor DarkCyan
+            Write-Host ("FinalUserMessageChars: {0}" -f [int]$resolvedPromptStats.FinalUserMessageCharacters) -ForegroundColor DarkCyan
+            Write-Host ("ProviderBoundMessageChars: {0}" -f [int]$resolvedPromptStats.TotalProviderBoundMessageCharacters) -ForegroundColor DarkCyan
+            Write-Host ("ApproxProviderInputTokensEstimate: {0}" -f [int]$resolvedPromptStats.ApproximateProviderInputTokensEstimate) -ForegroundColor DarkCyan
+            Write-Host ("ConfiguredMaxOutputTokens: {0}" -f [string]$resolvedPromptStats.ConfiguredMaxOutputTokens) -ForegroundColor DarkCyan
+            Write-Host ("EffectiveMaxOutputTokens: {0}" -f [int]$resolvedPromptStats.EffectiveMaxOutputTokens) -ForegroundColor DarkCyan
+            Write-Host ("ConfiguredMaxToolResultChars: {0}" -f [string]$resolvedPromptStats.ConfiguredMaxToolResultChars) -ForegroundColor DarkCyan
+            Write-Host ("EffectiveMaxToolResultChars: {0}" -f [int]$resolvedPromptStats.EffectiveMaxToolResultChars) -ForegroundColor DarkCyan
+            Write-Host '=== End Prompt Transport Stats ===' -ForegroundColor Cyan
+            Write-Host ''
+        }
+
         if ($resolvedOutputContract -eq 'markdown' -and -not [string]::IsNullOrWhiteSpace($message)) {
             $message = Remove-TTAgentDuplicateMarkdownHeadings -Markdown $message -WindowLines 40
         }
@@ -3045,7 +3262,7 @@ finally {
         throw
     }
     finally {
-        if ($null -ne $agentProc) {
+        if ($agentProcessStarted -and $null -ne $agentProc -and -not [string]::IsNullOrWhiteSpace($runtimeStatusPath)) {
             $null = Get-TTAgentPostflightDecision `
                 -RuntimeStatusPath $runtimeStatusPath `
                 -ProcessId $agentProc.Id `
@@ -3109,6 +3326,9 @@ finally {
                     -RagContextCharacters $markdownRagContextCharacters `
                     -RagModelConfigured $markdownRagModelConfigured `
                     -RagStatusReason $markdownRagStatusReason `
+                    -EmptyContentRecoveryCount $markdownEmptyContentRecoveryCount `
+                    -EmptyContentTerminalReason $markdownEmptyContentTerminalReason `
+                    -PromptTransportStats $promptTransportStats `
                     -ExitCode $exitCode `
                     -TranscriptFile $transcriptPath `
                     -StartedUtc $runStartedUtc `
@@ -3127,6 +3347,10 @@ finally {
             try { Remove-Item -LiteralPath $requestPath -Force } catch { }
         }
 
+        if (-not [string]::IsNullOrWhiteSpace($childScriptPath) -and (Test-Path -LiteralPath $childScriptPath -PathType Leaf)) {
+            try { Remove-Item -LiteralPath $childScriptPath -Force } catch { }
+        }
+
         if (-not [string]::IsNullOrWhiteSpace($toolCredentialPath) -and (Test-Path -LiteralPath $toolCredentialPath -PathType Leaf)) {
             try { Remove-Item -LiteralPath $toolCredentialPath -Force } catch { }
         }
@@ -3140,12 +3364,11 @@ finally {
 
 
 
-
 # SIG # Begin signature block
 # MIImyAYJKoZIhvcNAQcCoIImuTCCJrUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCYVAbV6UPl03TT
-# OY4qo9Q9x/MPRB5ObWBtLZfSg9bQSaCCIFgwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBEpBrWwNoo1KvC
+# JtfYugPeQ1ojocs9UzskgpDTBKGpx6CCIFgwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -3322,31 +3545,31 @@ finally {
 # RGF0YSBTeXN0ZW1zIFMuQS4xJDAiBgNVBAMTG0NlcnR1bSBDb2RlIFNpZ25pbmcg
 # MjAyMSBDQQIQaUxS13LZ+T2yWtALNyBsbTANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC4
-# I62+PwOCcvy9rzuTL3GQA0AgSQwD+zLKpJxquIg+iDANBgkqhkiG9w0BAQEFAASC
-# AYB0+XeEVqBikaGpEuZGYfFNDwQlwW28UQP0gCgmg9Pqu6BnvbLBpZdgGL3ecZJM
-# zpDyZl/97AxFERpmsN8a55GjLUN/6I/FopcHJ9shp/nml/9KPPO8B4jeZmEu1N8p
-# gwO6SYtAWQ1wDcX1ORFBsDJLaDqBKNqcPJPDQrAz15Ohsb3livkS5wrjg70omcG3
-# E1nchjK2Ke/d+Bo6mXE/4O0Nn0QvIzGwxG3n/FE5iYlck9ZtM8Il6wv4aIJkzPYB
-# GSrcYZy+D8qG9kl3g/S1rSGL4+QqcUacnw695FOG8SING6XQUTyr5F90VJo7E8uN
-# 1hDJJFcksmXCI+fufP15ywHUXSC4S/r6OHSI7D0XZBI0VXfCJcPfzt/XJ7dWegrh
-# D/VlJsC6RCgCMfozf2wqpUDuhXjjj+2B1VhmtjuZQQJMsfz7rwGTWCKrpEC6Tb+a
-# TpUDNRbZorBgjaEsnDlbZImGyNUDO2NMq7lKo8lc5upbtnYzwrYUCITBXEGUN35S
-# JkmhggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQGEwJV
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAt
+# Q9Cnu1AQVafx6umxAUBWmflsZcNps8RE+WExnVfTAzANBgkqhkiG9w0BAQEFAASC
+# AYB94qPYBm+h6whBoL7L2gMq1c0Q6cxeOppLqplhWN2Ad2XiRQ4Hz6qUw8zZcuUR
+# C2aKOAStC7egCBWVPj/eIEkXTmABEFNAzG7pt0BobXod1leEvxt24wILPC8LcAlR
+# lVmTyLg2LqUFn1YuCexvC3CMvmwNI4x/+0uwNcmrYZ2KUocJ92aLorh8C+zb8GDF
+# SJHJB1ZwIlXYvUTcCqU6HOi0aSl7iUUEbdcCU+W70FdKO6difQui/YnUgVCJzAUD
+# BJ/VMSY4QSqxAqN9HvaL0413a5zXEttUs4bsvFs9rF3K66QG/++zJ0D36XKzTD5E
+# qAj3Gjpeuent9NxDguq+mTFR1XL0TnhA4lFcBWKLnPIoLMOSz4am9nT3Etpzc7fQ
+# KPL0WhI0A8BltA7fl7a1QNbTLVRP6c3DWDYSSKNSQmMjkZNvZbGjqW0tVyERY+/t
+# 380kJRCcd19B1QJmakmX6REeuaeeD7wLs6MgTk97/nRneWDDK0EDSchdGghxDRPd
+# nzyhggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQGEwJV
 # UzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0IFRy
 # dXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0ExAhAI
 # T9wzT35FTtvDD4/5khg1MA0GCWCGSAFlAwQCAQUAoGkwGAYJKoZIhvcNAQkDMQsG
-# CSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMTIxMjIxMzE3WjAvBgkqhkiG
-# 9w0BCQQxIgQgHlrGzdqPV0MaolclsITnA90YIqKIZoRaGKBigCUS1/swDQYJKoZI
-# hvcNAQEBBQAEggIAZpulQJY7hIxkHo35ZwfFhj+enGGOTjCB7FpMsiG2SI4MI36W
-# KkG+7wwOZOZzQponS8zDoS+DGjLVPkw+olWpzjNKpx1RbpVYDm7sG9gVfJpZ/Cu4
-# 5BeLgM7fAcxICjkFalcXwlCi712iFM7+TVip3wAcM9ArayPxP3oE2wi8BdFbiHuM
-# eRrC0k+E5pz1ZbSBnWAAQMDvsgZ5xAeRs7UV2Em97obBzP24GudlzJG516NhuwdM
-# x5ustLp+ktWk0YkzPKO5UE34/RQjKNFMniHTqFviawCQ0cyKPCVyWLn2QIvibexT
-# c/qBMBXYhT8RlVbUJA6+uO7ARXErOxBvss7+B6aQGIW+eE1MgRkRT12u7sC5jG4l
-# fAsYYArFhchEcG1KeYofiN74UPFxBPKejxp03dSUlwMmLY4GHfFPbrwnUxQkoUFl
-# KgozHL/xy9A1goULKWwrTCIf5rdHAh1LDQpQ3ATnrwQHWl8749QHul+xOjxUZRe9
-# ZBEZo6NNEGSxp4qMDWZPcRbAwKyFqD/I0ISAnY7L09srFsnEhjkvNPPGOrfO6Lfu
-# tRM0cfOfTAEzUMVxe6+OXuvU5sVwW4yv1e1ep40ogVYtdiR8diPMirA2I5Ndoflq
-# cX+NeBnQt3PwupAx4BWl5uOlCQ1x3Y0iUcr4oYwmnBWc43vdtDJ+Ra/odm8=
+# CSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMTI5MDQwNTQ3WjAvBgkqhkiG
+# 9w0BCQQxIgQgx6V7HgrMK7akjrLozlYaG9tQ4pd0GILRxcqQmVIv8WYwDQYJKoZI
+# hvcNAQEBBQAEggIAsIxg+LdhD0LCpLF6xG+1RUFh2um+v2AWDgWv2niIEZRY7XDy
+# x6C8sPri+OGyXr7zbdZaW60JTD7LlXEMTT8t0rndnOw57CoZbtnHJjrEZDrgmhT3
+# rJvCQXdfqYWNnC1SLp2LFNQ61gIAL5WKfcXnU11QeMvjkhjehUClc7eSnLfX8Kck
+# UfhqU6hsrVvwilqA6jOClmzSt5pvqoqTT/FLtGeNJOJBIoMsbXb7R3bPLdqvNj0H
+# e36Zjlcfg3cTcpj6TzEKN8ER+kO4OR8CUFAsnq1+UKrwCnkQR20CVkJz/C/fM4ZB
+# mDK2PyZhQVW5efJ/1Gf+fmMb+YYJzKLbpOvwDzBmR1lYH/3qcKhRWjGcyQoS5IPV
+# Mh4vQuirzhfpGiEpLmyApjdcRHETis2LWvjH8dRM1EGVQkQhJ9RRAWvUqN3q225G
+# wxgO6kEyNHuFqduhPKqH7IXTpApE47ar4bcAUSHpPyNA8BHi4d3kGWzuif5fcKn8
+# bmLq51cNcfUuk/zNuzPMR0i+w3HjzW0gN9sZTLUsQzIARJP4iTA1+qi9YCbqRncU
+# dz1oyV5sL/PPqr+38XyWY1YNvh/XdHQWK0OmuRWItlSDJOH+QcLgSZf2Shyj1T+h
+# T5PR5TlyU1LVUFj2uay/R3itDFwmgZuytR06Eg+dcmPR2T/mjaLYZ9fe/B8=
 # SIG # End signature block

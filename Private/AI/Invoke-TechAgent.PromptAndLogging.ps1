@@ -1215,6 +1215,9 @@ function Write-TTAgentMarkdownLog {
         [int]$RagContextCharacters,
         [string]$RagModelConfigured,
         [string]$RagStatusReason,
+        [int]$EmptyContentRecoveryCount,
+        [string]$EmptyContentTerminalReason,
+        [object]$PromptTransportStats,
         [int]$ExitCode,
         [string]$TranscriptFile,
         [DateTime]$StartedUtc,
@@ -1378,6 +1381,23 @@ function Write-TTAgentMarkdownLog {
     else {
         $RagStatusReason.TrimEnd()
     }
+    $emptyContentTerminalReasonText = if ([string]::IsNullOrWhiteSpace($EmptyContentTerminalReason)) {
+        'None'
+    }
+    else {
+        $EmptyContentTerminalReason.TrimEnd()
+    }
+    $promptTransportStatsText = if ($null -eq $PromptTransportStats) {
+        '(none)'
+    }
+    else {
+        try {
+            ($PromptTransportStats | ConvertTo-Json -Depth 8 -Compress)
+        }
+        catch {
+            '(unavailable)'
+        }
+    }
 
     $ingestionSummaryCandidates = [System.Collections.Generic.List[string]]::new()
     $localDataRoot = $env:TT_LocalDataRoot
@@ -1533,6 +1553,9 @@ function Write-TTAgentMarkdownLog {
         ('RagContextCharacters: {0}' -f $RagContextCharacters)
         ('RagModelConfigured: {0}' -f $ragModelConfiguredText)
         ('RagStatusReason: {0}' -f $ragStatusReasonText)
+        ('EmptyContentRecoveryCount: {0}' -f $EmptyContentRecoveryCount)
+        ('EmptyContentTerminalReason: {0}' -f $emptyContentTerminalReasonText)
+        ('PromptTransportStatsJson: {0}' -f $promptTransportStatsText)
         'ToolTrace:'
         $toolTraceText
         'Reason:'
@@ -1554,8 +1577,8 @@ function Write-TTAgentMarkdownLog {
 # SIG # Begin signature block
 # MIImyAYJKoZIhvcNAQcCoIImuTCCJrUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDaqDTuMW/Yeclb
-# ADDRGIrD2iamsW2o09eYnxtcpzTj8aCCIFgwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBynPbbGUg6MLMB
+# xQJJ2ZQpdoJRLOQz99laWjeN7O0smKCCIFgwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1732,31 +1755,31 @@ function Write-TTAgentMarkdownLog {
 # RGF0YSBTeXN0ZW1zIFMuQS4xJDAiBgNVBAMTG0NlcnR1bSBDb2RlIFNpZ25pbmcg
 # MjAyMSBDQQIQaUxS13LZ+T2yWtALNyBsbTANBglghkgBZQMEAgEFAKCBhDAYBgor
 # BgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEE
-# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAX
-# A4n5cpZWWC9Kfdmyo3L5227G51Mxer8WsK7ah/y5UjANBgkqhkiG9w0BAQEFAASC
-# AYBO2dVR/Ho83uSRAZCH1qUkDRplr9ev+2ML5xGa52ZhqWLIgXLDHzotpPezIEjx
-# JxOJxa6Ww2HTOMJgyMJflbj5pID9FuatjjeNmlSIeFehdnADjL+GlsKVLlu+rJ9g
-# paq8AohgnBIK/qirP0N4wb/fBCPPwsTtAzMo808LAaiwRkWnaxUVJNBS+rJBZ/Ld
-# tCZE1gwSiGZD3BsvQIjgjf1XNS++uDupqK19bTsnFAkJoOCibOxNGcTa3y0VICvj
-# fxXVrna+A3ACWdCwbH+48lCqN1t6m8mzXBIx2eYmlAYJBNcLNtU34H/6gMdaUysM
-# 2MEq7PBrz+UCXJiDH5loySr6t6KSvAKLeAVOeLFyzVLg12I+Gsw0lXHuSYWHPc8h
-# TzlBCc6qyu77cc8Adkf6FHS6mpJ0DoC+3VYgdO3hHYCiefh4kJXsyCXPIyIv0Zni
-# w3OQdCXd2R8daUBJOI5Ywr0d1SAcGXe5c4yFXmBGxaw3Un2h3DRU7HibQAYyow53
-# okmhggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQGEwJV
+# MBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC0
+# btPse8OLEQ+7D8xp0D6Ktdag44yicrZd5f0rPHTrmTANBgkqhkiG9w0BAQEFAASC
+# AYAEqmwNttDS8OM4kaC4G4TnTKnwkojXoFWkygpt2IP1Zw9tdnU+N2LVWftpRUfL
+# 5rShuzAz/5j6p2lXzAI12bLJ4edxqyfE3s/PZRYQ0+PbubFtewD1W34qux8iMRVx
+# pJSlyiZyNvUy5M68zaL/Vy5b79gaO15lQNmEnREqR4JmY/4YaodyB9YwBdFwazXs
+# vd4eREBBfJLuUi/CDbCIg20GkCgV/m9vqc8+tdf9nwBuyr/oGewwzN3dyqvRVuNY
+# YtY4PP1U6MdFIB3NfrCmDutFyQ5L6aN2SU+dsWDxzRvh47Rv5mCG4QCktcW2JA5F
+# kPfHlDOb1QTn0g7RwZhdrPBsfvdBI7CXQBSzagr8FPQSB4P08qkvacbUAsiMLUoC
+# DMTSfdoB/LOpHiV9amMMp0intqod8o6M2xn83vNgfHtbDMazQLjNh2dzavCB3oz+
+# TjIJSJHjUrny4RapiDRmmLF+PQ/47IuR902GOAfLbrFWWJhCc9H4o+NnTq58eSZK
+# gYihggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQGEwJV
 # UzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0IFRy
 # dXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0ExAhAI
 # T9wzT35FTtvDD4/5khg1MA0GCWCGSAFlAwQCAQUAoGkwGAYJKoZIhvcNAQkDMQsG
-# CSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMTE1MjEwMzQ1WjAvBgkqhkiG
-# 9w0BCQQxIgQg2Gs3iF+rqs1D12nwnG8LlRQaBb4/0OH+QCwKyHNpd3gwDQYJKoZI
-# hvcNAQEBBQAEggIAYAM1he0nQkbK1UPZogzmQKvNWIj7imKF8CAtUHU2XaldSWU2
-# Kiiu5CgAUNJY1fPhirusiV1RO7JPwi9sp537ydgpQoSEzIbajQDPs6d9PUoP/cXi
-# bueI3fVn0ZM3IO9N6lo31YgpiKWUzwaXbp6P5ec9f37GCe96NcJWbfRTfRrSGn3j
-# dI1CatnSH/oPndJ2dAjJ3JJolbuh1/PAtQ6KhZwjRkFp8KudsRqQX15OiXCS5SD/
-# LbcbG3+W9ELbPX4G2IcGjWrqtk8884k8StlzZWATLfJf7pI7G6JPMTF0RBxiCXo5
-# sqL5bujzk0o68aLrF+/aDNO/f7iUAA6TJyqwYik841ZhkIS0m29V3HlLaFuujObO
-# FS6Qr7p9wli4fNMovymH5D9TqKYshCykXGaYCcsjseLJD9/mqGTMOCZcG1IzfKIB
-# ZZZkPh3nHbjmGh/mTw9Bc7wDRfAhc3LUfFd3TMqcsVUmNDKCTe1ds1ct57Dbom2/
-# yT58KxbECIBM7GqOlviSO5VhQ86oQeiKPoXPAY3nSRYGOBqegQaE23xyyA6lTJ1/
-# h8TWg/U1mV07y2x08VKzTLj1FcC+D081QKkIlig8k8G9iyZHn/9yT3whvEACknoS
-# 89L3DzbV2yzm9nx+odt43V2WmxW52jlZv9lf/qze5zHpbXhCn+JZ71lfqMg=
+# CSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMTI5MDQwNTQzWjAvBgkqhkiG
+# 9w0BCQQxIgQgE2PDW1pLCu2vl7ptrLId641FKLRvTGQ43B9ChdBhJ90wDQYJKoZI
+# hvcNAQEBBQAEggIAH9kCRruuvltfKfMjXEQwHHeXodbhR/zcRh3FW3j0S2LVXLx4
+# q2UQ4/JJaA1QG1TT9izjQqIN7A9e8t0w/sPi9/0V2JJiE1BkMaWwekC0zwy2v2BY
+# fL6r2IcMPW9quIBQW7o62ikKdKpYSDUnfLObBEADQ+8JCQ3ahBJ1BTOhr9aTKVG8
+# vxOsRHDeKR/3XLfrBHvdkyJ339Ca0F3Yf0byLBh6zHQGzt4Q2UoTRyoqrRpAoNIm
+# OZrAkXPpbCAOhU93zSltcX16ZszW1U0S8uy99vQ1rj47Wi5iNTKD7hk47kEpSGnf
+# 4NrBYwxY7OOLTYopymYSne2lFb8AQNUHzynXzTNTLD++3kSsjiZGA0k5cmq1cuYI
+# c4nuozJxzWru1hy8IcJvO1M4zuS06I9/dO3GI4kksBbhrJ1skbIQChEH5+FRjyjf
+# ABi8xOLetMzKhq3kbSJ2KgJqjC9s1RQy+8nNg6thPl0u/dKrOSo0XyKBykffBZLe
+# WJXZNQMs5m7b//H+NGmyPsT8WDCbCtdE9xfk923reVLnYKzXAJfAYpP7gRhJBs7T
+# YxvXTU7KIDKSGMh316l7gXozwrsbtTcSzvVbgdwSxPFzL7dr6J9Bk3ZpbpQB3FPO
+# Mjt8DSoebJvNSNcz7/MN+ReWjPron8ziXL6zgpyTd63mGB7biimVv5F7xeY=
 # SIG # End signature block
